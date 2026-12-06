@@ -84,7 +84,7 @@ window.__LG_CFG = { keys: ['carcare.cruze.v1'], msg: '시트에서 불러오는 
 /* ============================================================ 디자인 토큰 */
 :root{
   --bg:#F2F4F6; --card:#FFFFFF; --card2:#F7F8FA; --card3:#F2F4F6;
-  --ink:#191F28; --ink2:#4E5968; --sub:#8B95A1; --line:#E5E8EB; --line2:#F2F4F6;
+  --ink:#191F28; --ink2:#4E5968; --sub:#8B95A1; --muted:#8B95A1; --line:#E5E8EB; --line2:#F2F4F6;
   --blue:#3182F6; --blue-soft:#E8F3FF; --blue-ink:#1B64DA;
   --red:#F04452; --red-soft:#FFEEF0; --red-ink:#E02A3A;
   --orange:#F59F00; --orange-soft:#FFF5E0; --orange-ink:#C77800;
@@ -96,7 +96,7 @@ window.__LG_CFG = { keys: ['carcare.cruze.v1'], msg: '시트에서 불러오는 
 }
 [data-theme="dark"]{
   --bg:#101012; --card:#1C1C20; --card2:#25252A; --card3:#2A2A30;
-  --ink:#F2F4F6; --ink2:#B8C0C9; --sub:#8B95A1; --line:#2C2C34; --line2:#26262D;
+  --ink:#F2F4F6; --ink2:#B8C0C9; --sub:#8B95A1; --muted:#8B95A1; --line:#2C2C34; --line2:#26262D;
   --blue:#4B90FF; --blue-soft:#192840; --blue-ink:#82B4FF;
   --red:#FF6B78; --red-soft:#34191D; --red-ink:#FF9AA3;
   --orange:#FFB020; --orange-soft:#312412; --orange-ink:#FFC566;
@@ -936,6 +936,8 @@ function normalize(o){
   s.fuel.sort((a,b) => String(b.date).localeCompare(String(a.date)) || (Number(b.odo||0) - Number(a.odo||0)));
   s.notes = Array.isArray(s.notes) ? s.notes : [];
   s.checks = s.checks && typeof s.checks === 'object' ? s.checks : {};
+  // 이 기기에서 지운 기록 id — 시트에 아직 남아 있어도 다시 나타나지 않게 합니다.
+  s.deletedIds = s.deletedIds && typeof s.deletedIds === 'object' ? s.deletedIds : {};
   s.settings = Object.assign({ theme:'auto', sheetUrl:'' }, s.settings || {});
   return s;
 }
@@ -1472,6 +1474,8 @@ function recordSheet(id){
       return;
     }
     S.records = S.records.filter(x => x.id !== r.id);
+    S.deletedIds = S.deletedIds || {};
+    S.deletedIds[r.id] = new Date().toISOString();   // 시트에 남아 있어도 다시 들어오지 않게
     persist(); closeSheet(); renderAll(); toast('기록을 삭제했어요.');
   };
 }
@@ -1705,19 +1709,49 @@ function applyItemOverrides(list){
     if (o.months != null && !isNaN(Number(o.months)) && Number(o.months) > 0) it.months = Number(o.months);
   });
 }
+/* 시트에서 받은 내용과 이 기기 기록을 id 기준으로 합칩니다.
+   · 시트에 없는 이 기기 기록(아직 못 보낸 것)은 지우지 않고 남깁니다.
+   · 이 기기에서 지운 기록(deletedIds)은 시트에 남아 있어도 다시 들이지 않습니다.
+   · 차량 정보·설정은 시트 것을 따르되, 시트 주소와 테마는 이 기기 값을 유지합니다. */
+function mergeIncoming(incoming, local, url){
+  const next = normalize(incoming);
+  const del = (local && local.deletedIds) || {};
+  const recIds = {}; next.records.forEach(function(r){ recIds[r.id] = true; });
+  ((local && local.records) || []).forEach(function(r){
+    if (r && r.id && !recIds[r.id] && !del[r.id]) { next.records.push(r); recIds[r.id] = true; }
+  });
+  const fuelIds = {}; next.fuel.forEach(function(f){ fuelIds[f.id] = true; });
+  ((local && local.fuel) || []).forEach(function(f){
+    if (f && f.id && !fuelIds[f.id] && !del[f.id]) { next.fuel.push(f); fuelIds[f.id] = true; }
+  });
+  next.records = next.records.filter(function(r){ return !del[r.id]; });
+  next.fuel = next.fuel.filter(function(f){ return !del[f.id]; });
+  next.records.sort(function(a,b){ return String(b.date).localeCompare(String(a.date)); });
+  next.fuel.sort(function(a,b){ return String(b.date).localeCompare(String(a.date)) || (Number(b.odo||0) - Number(a.odo||0)); });
+  next.deletedIds = del;
+  next.settings.sheetUrl = url;
+  next.settings.theme = (local && local.settings && local.settings.theme) || next.settings.theme;
+  const keepOdo = (local && local.vehicle && Number(local.vehicle.odometer) || 0);
+  if (keepOdo > (Number(next.vehicle.odometer) || 0)) {   // 더 최근에 적은 주행거리는 지키기
+    next.vehicle.odometer = keepOdo;
+    next.vehicle.odometerAsOf = (local.vehicle.odometerAsOf) || next.vehicle.odometerAsOf;
+  }
+  next.mode = 'real';
+  return next;
+}
 function pullSheet(force){
   if (!sheetUrl()) return Promise.resolve({ applied:false, hasData:false });
   setDot('busy', '불러오는 중…');
   return jsonp('load').then(res => {
     if (!res || res.ok !== true) throw new Error((res && res.error) || '불러오기 실패');
     const incoming = res.data || res;
-    const hasData = incoming && Array.isArray(incoming.records) && incoming.records.length > 0;
+    /* 시트에 정비 기록이 없고 주유 기록만 있어도 '데이터 있음'으로 봅니다(예전에는 통째로 못 불러왔음). */
+    const hasData = !!(incoming && ((Array.isArray(incoming.records) && incoming.records.length) ||
+                                    (Array.isArray(incoming.fuel) && incoming.fuel.length)));
     let applied = false;
     if (hasData && (force || !S.records.length)) {
       const url = sheetUrl();
-      const next = normalize(incoming);
-      next.settings.sheetUrl = url;
-      next.mode = 'real';
+      const next = mergeIncoming(incoming, S, url);   // 통째 교체 대신 id 기준 병합
       applyItemOverrides(res.items);
       S = next; persist(true); renderAll(); applied = true;
     }
